@@ -1,4 +1,4 @@
-cat > bot_sol.py << 'EOF'
+cat > bot.py << 'EOF'
 import modal
 import time
 import json
@@ -9,23 +9,23 @@ from collections import Counter
 from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
 from urllib.parse import urlencode
 
-app = modal.App("binance-grid-sol")
+app = modal.App("binance-grid-bot")
 image = modal.Image.debian_slim().pip_install(
     "requests", "cryptography", "websocket-client")
 
 # ===== الإعدادات =====
 BASE_URL = "https://api.binance.com"
 WS_URL = "wss://ws-api.binance.com:443/ws-api/v3"
-SYMBOL = "SOLUSD1"
-BASE_ASSET = "SOL"
-QUOTE_ASSET = "USD1"
-GRID_STEP = Decimal("0.04")         # فرق 0.20 دولار بين كل أمر
-ORDER_USD = Decimal("6")            # قيمة كل أمر (بعملة USD1)
+SYMBOL = "BTCU"
+BASE_ASSET = "BTC"
+QUOTE_ASSET = "U"
+GRID_STEP = Decimal("35")           # فرق 15 دولار بين كل أمر
+ORDER_USD = Decimal("6")            # قيمة كل أمر (بعملة U)
 MAX_ORDERS_PER_SIDE = 1000000       # بدون سقف عمليًا (الرصيد هو الحد)
 RECONCILE_SECONDS = 60              # مطابقة احتياطية عبر REST
 SYNC_SECONDS = 120                  # مزامنة الشبكة وسد الفراغات
 EXTEND_GRID = True                  # تمديد الشبكة بالرصيد الزائد
-RESERVE_QUOTE = Decimal("0")        # احتياطي من USD1 لا تستخدمه المزامنة
+RESERVE_U = Decimal("0")            # احتياطي من U لا تستخدمه المزامنة
 DRY_RUN = True                      # True = اختبار فقط بدون أوامر حقيقية
 
 
@@ -107,7 +107,7 @@ def run_grid_bot():
         return bal.get(QUOTE_ASSET, Decimal("0")), bal.get(BASE_ASSET, Decimal("0"))
 
     # ===== الأوامر (LIMIT_MAKER) =====
-    def place(side, price, qty, retry=True):
+    def place(side, price, qty):
         price = floor_to(price, f["tick"])
         qty = floor_to(qty, f["step"])
         if qty <= 0 or price * qty < f["min_notional"]:
@@ -125,11 +125,10 @@ def run_grid_bot():
             return False
         if st != 200:
             # LIMIT_MAKER يُرفض لو كان سينفذ فورًا كـ taker (الخطأ -2010)
-            if retry and res.get("code") == -2010:
-                cur = get_price()
-                new_price = min(price, cur - f["tick"]) if side == "BUY" else max(price, cur + f["tick"])
-                print(f"↩️ {side} @ {price} كان سينفذ فورًا، إعادة المحاولة @ {new_price}")
-                return place(side, new_price, qty, retry=False)
+            # نتركه للمزامنة لتضعه في مستواه الصحيح بدل كسر نمط الشبكة
+            if res.get("code") == -2010:
+                print(f"⏳ {side} @ {price} كان سينفذ فورًا (maker)، تُرك للمزامنة لتضعه في مستواه الصحيح")
+                return False
             print(f"❌ فشل أمر {side} @ {price}: {res}")
             return False
         if DRY_RUN:
@@ -141,16 +140,16 @@ def run_grid_bot():
         return True
 
     def build_grid(price):
-        quote, base = get_free()
+        quote, btc = get_free()
         n_buy = min(int(quote // ORDER_USD), MAX_ORDERS_PER_SIDE)
         for i in range(n_buy):
             p = price - GRID_STEP * (i + 1)
             place("BUY", p, ORDER_USD / p)
         sell_qty = floor_to(ORDER_USD / price, f["step"])
-        n_sell = min(int(base // sell_qty), MAX_ORDERS_PER_SIDE) if sell_qty > 0 else 0
+        n_sell = min(int(btc // sell_qty), MAX_ORDERS_PER_SIDE) if sell_qty > 0 else 0
         for i in range(n_sell):
             place("SELL", price + GRID_STEP * (i + 1), sell_qty)
-        print(f"📐 الشبكة: {n_buy} شراء | {n_sell} بيع | {QUOTE_ASSET}={quote} {BASE_ASSET}={base}")
+        print(f"📐 الشبكة: {n_buy} شراء | {n_sell} بيع | {QUOTE_ASSET}={quote} {BASE_ASSET}={btc}")
 
     # ===== مزامنة الشبكة: سد الفراغات وتمديدها بالرصيد الزائد =====
     def sync_grid():
@@ -176,9 +175,9 @@ def run_grid_bot():
         buys = {idx(Decimal(o["price"])) for o in opens if o["side"] == "BUY"}
         sells = {idx(Decimal(o["price"])) for o in opens if o["side"] == "SELL"}
 
-        quote, base = get_free()
-        quote_left = max(Decimal("0"), quote - RESERVE_QUOTE)
-        base_left = base
+        quote, btc = get_free()
+        quote_left = max(Decimal("0"), quote - RESERVE_U)
+        btc_left = btc
         slots = f["max_orders"] - len(opens) - 2
         todo_buy, todo_sell = [], []
 
@@ -215,10 +214,10 @@ def run_grid_bot():
         for k in todo_sell:
             L = r + step * k
             q = floor_to(ORDER_USD / L, f["step"])
-            if done >= slots or q <= 0 or base_left < q:
+            if done >= slots or q <= 0 or btc_left < q:
                 break
             if place("SELL", L, q):
-                base_left -= q
+                btc_left -= q
                 done += 1
 
         # تمديد الشبكة بالرصيد الزائد
@@ -227,7 +226,7 @@ def run_grid_bot():
                 k = min(buys) - 1
                 while done < slots and quote_left >= ORDER_USD:
                     L = r + step * k
-                    if L <= 0 or not place("BUY", L, ORDER_USD / L):
+                    if not place("BUY", L, ORDER_USD / L):
                         break
                     quote_left -= ORDER_USD
                     done += 1
@@ -237,11 +236,11 @@ def run_grid_bot():
                 while done < slots:
                     L = r + step * k
                     q = floor_to(ORDER_USD / L, f["step"])
-                    if q <= 0 or base_left < q:
+                    if q <= 0 or btc_left < q:
                         break
                     if not place("SELL", L, q):
                         break
-                    base_left -= q
+                    btc_left -= q
                     done += 1
                     k += 1
 
@@ -301,8 +300,8 @@ def run_grid_bot():
             stats["volume"] += info["price"] * executed
             if info["side"] == "BUY":
                 try:
-                    _, base_free = get_free()
-                    qty = min(executed, base_free)
+                    _, btc_free = get_free()
+                    qty = min(executed, btc_free)
                 except Exception as e:
                     print(f"⚠️ تعذّر جلب الرصيد ({e})، سيُستخدم حجم التنفيذ")
                     qty = executed
@@ -330,12 +329,6 @@ def run_grid_bot():
     print(f"🚀 بوت الشبكة ({SYMBOL}) بدأ على Modal | DRY_RUN={DRY_RUN}")
     load_filters()
 
-    cur_price = get_price()
-    pct = GRID_STEP / cur_price * 100
-    print(f"💲 السعر الحالي: {cur_price} | الفرق {GRID_STEP} = {pct:.3f}% من السعر")
-    if pct > 5:
-        raise SystemExit("❌ الفرق كبير جدًا مقارنة بالسعر، عدّل GRID_STEP")
-
     threading.Thread(target=ws_listener, daemon=True).start()
 
     st, opens = call("GET", "/api/v3/openOrders", {"symbol": SYMBOL})
@@ -346,7 +339,7 @@ def run_grid_bot():
     print(f"📋 أوامر مفتوحة موجودة: {len(active)}")
 
     if not active:
-        build_grid(cur_price)
+        build_grid(get_price())
     else:
         sync_grid()
 
@@ -389,5 +382,5 @@ def main():
         run_grid_bot.remote()
     else:
         run_grid_bot.spawn()
-        print(f"✅ تم إطلاق بوت {SYMBOL}. راقبه: modal app logs binance-grid-sol")
+        print(f"✅ تم إطلاق بوت {SYMBOL}. راقبه: modal app logs binance-grid-bot")
 EOF
